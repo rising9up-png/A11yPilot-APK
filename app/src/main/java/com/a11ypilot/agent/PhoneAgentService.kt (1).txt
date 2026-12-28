@@ -1,0 +1,480 @@
+package com.a11ypilot.agent
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.graphics.Bitmap
+import android.graphics.Path
+import android.graphics.Rect
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.Base64
+import android.view.Display
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.TimeUnit
+
+data class IndexedNode(val id: Int, val info: AccessibilityNodeInfo)
+
+class PhoneAgentService : AccessibilityService() {
+
+    companion object {
+        var instance: PhoneAgentService? = null
+    }
+
+    private val client = OkHttpClient.Builder()
+        .pingInterval(20, TimeUnit.SECONDS)
+        .build()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var webSocket: WebSocket? = null
+    private var lastWsUrl: String? = null
+    private var manualDisconnect = false
+    private var reconnectAttempt = 0
+    private val reconnectRunnable = Runnable {
+        val url = lastWsUrl
+        if (!manualDisconnect && !url.isNullOrBlank()) {
+            connectToRelay(url)
+        }
+    }
+    private val currentNodes = mutableListOf<IndexedNode>()
+    private var lastPushMs = 0L
+    var onLocalSnapshotHook: ((JSONObject) -> Unit)? = null
+
+    private val blockedPackages = setOf(
+        "com.google.android.apps.nbu.paisa.user",
+        "com.phonepe.app",
+        "net.one97.paytm",
+        "in.org.npci.upiapp",
+        "com.dreamplug.androidapp",
+        "com.whatsapp.w4b.payments",
+        "com.sbi.lotusintouch",
+        "com.csam.icici.bank.imobile",
+        "com.hdfcbank.payzapp",
+        "com.axis.mobile"
+    )
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+    }
+
+    override fun onDestroy() {
+        disconnect()
+        onLocalSnapshotHook = null
+        overlayView?.detach()
+        overlayView = null
+        instance = null
+        super.onDestroy()
+    }
+
+    override fun onInterrupt() {}
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val now = System.currentTimeMillis()
+        if ((webSocket == null && onLocalSnapshotHook == null) || now - lastPushMs < 350L) return
+        lastPushMs = now
+        pushScreenSnapshot()
+    }
+
+    fun connectToRelay(wsUrl: String) {
+        mainHandler.removeCallbacks(reconnectRunnable)
+        manualDisconnect = false
+        lastWsUrl = wsUrl
+        webSocket?.close(1000, "Reconnecting")
+        webSocket = null
+        val request = Request.Builder().url(wsUrl).build()
+        webSocket = client.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(ws: WebSocket, response: Response) {
+                reconnectAttempt = 0
+                pushScreenSnapshot()
+            }
+
+            override fun onMessage(ws: WebSocket, text: String) {
+                mainHandler.post {
+                    try {
+                        val msg = JSONObject(text)
+                        when (msg.optString("type")) {
+                            "device:action" -> {
+                                val actionObj = msg.optJSONObject("action") ?: return@post
+                                val requestId = msg.optString("requestId", "")
+                                val ok = executeAction(actionObj)
+                                val result = JSONObject()
+                                    .put("type", "action:result")
+                                    .put("requestId", requestId)
+                                    .put("ok", ok)
+                                    .put("action", actionObj.optString("action"))
+                                ws.send(result.toString())
+                                mainHandler.postDelayed({ pushScreenSnapshot() }, 280L)
+                            }
+                            "device:read" -> {
+                                pushScreenSnapshot()
+                            }
+                            "device:screenshot" -> {
+                                val requestId = msg.optString("requestId", "")
+                                captureAndSendScreenshot(ws, requestId)
+                            }
+                            "device:overlay" -> {
+                                val overlayObj = msg.optJSONObject("overlay") ?: return@post
+                                handleSkydiveOverlay(overlayObj)
+                            }
+                        }
+                    } catch (_: Exception) {}
+                }
+            }
+
+            override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                webSocket = null
+                scheduleReconnect()
+            }
+
+            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                webSocket = null
+                scheduleReconnect()
+            }
+        })
+    }
+
+    private fun scheduleReconnect() {
+        if (manualDisconnect || lastWsUrl.isNullOrBlank()) return
+        val delayMs = when (reconnectAttempt) {
+            0 -> 3000L
+            1 -> 6000L
+            else -> 12000L
+        }
+        reconnectAttempt++
+        mainHandler.removeCallbacks(reconnectRunnable)
+        mainHandler.postDelayed(reconnectRunnable, delayMs)
+    }
+
+    fun disconnect() {
+        manualDisconnect = true
+        mainHandler.removeCallbacks(reconnectRunnable)
+        overlayView?.clearAll()
+        webSocket?.close(1000, "Client closed")
+        webSocket = null
+    }
+
+    fun pushScreenSnapshot() {
+        val raw = dumpScreenAsJson()
+        onLocalSnapshotHook?.invoke(raw)
+        val snapshot = JSONObject(raw.toString()).put("type", "screen:snapshot")
+        webSocket?.send(snapshot.toString())
+    }
+
+    fun formatSnapshotAsTextList(snapshot: JSONObject): String {
+        if (snapshot.optBoolean("privacyPaused", false)) {
+            return "[Privacy Guard active on UPI/banking screen — screen reading paused]"
+        }
+        val arr = snapshot.optJSONArray("elements") ?: return "No elements found."
+        if (arr.length() == 0) return "No interactive elements visible."
+        val sb = StringBuilder()
+        for (i in 0 until arr.length()) {
+            val el = arr.optJSONObject(i) ?: continue
+            val id = el.optInt("id", i + 1)
+            val txt = el.optString("text", "").trim()
+            val desc = el.optString("contentDescription", "").trim()
+            val label = when {
+                txt.isNotEmpty() && desc.isNotEmpty() && txt != desc -> "$txt ($desc)"
+                txt.isNotEmpty() -> txt
+                desc.isNotEmpty() -> desc
+                else -> el.optString("className", "element").substringAfterLast('.')
+            }
+            val tags = mutableListOf<String>()
+            if (el.optBoolean("clickable", false)) tags.add("clickable")
+            if (el.optBoolean("editable", false)) tags.add("input")
+            if (!el.isNull("checked")) tags.add(if (el.optBoolean("checked")) "ON" else "OFF")
+            val tagStr = if (tags.isNotEmpty()) " {${tags.joinToString(", ")}}" else ""
+            sb.append("[$id] $label$tagStr\n")
+        }
+        return sb.toString().trim()
+    }
+
+    fun captureScreenshotBase64(callback: (ok: Boolean, jpegDataUrl: String?, error: String?, privacyPaused: Boolean) -> Unit) {
+        val pkg = rootInActiveWindow?.packageName?.toString() ?: ""
+        if (blockedPackages.contains(pkg)) {
+            callback(false, null, "Privacy Guard active — screenshot paused on UPI/banking screen.", true)
+            return
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            callback(false, null, "Screenshot capture requires Android 11 or newer.", false)
+            return
+        }
+        takeScreenshot(
+            Display.DEFAULT_DISPLAY,
+            mainExecutor,
+            object : TakeScreenshotCallback {
+                override fun onSuccess(screenshot: ScreenshotResult) {
+                    try {
+                        val hw = Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace)
+                        screenshot.hardwareBuffer.close()
+                        val soft = hw?.copy(Bitmap.Config.ARGB_8888, false)
+                        hw?.recycle()
+                        if (soft == null) {
+                            callback(false, null, "Failed to decode screenshot buffer.", false)
+                            return
+                        }
+                        val maxW = 720
+                        val scaled = if (soft.width > maxW) {
+                            val newH = (soft.height * (maxW.toFloat() / soft.width)).toInt().coerceAtLeast(1)
+                            Bitmap.createScaledBitmap(soft, maxW, newH, true)
+                        } else soft
+                        val out = ByteArrayOutputStream()
+                        scaled.compress(Bitmap.CompressFormat.JPEG, 65, out)
+                        if (scaled !== soft) soft.recycle()
+                        scaled.recycle()
+                        val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                        callback(true, "data:image/jpeg;base64,$b64", null, false)
+                    } catch (_: Exception) {
+                        callback(false, null, "Screenshot encoding failed.", false)
+                    }
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    val reason = if (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+                        "Screenshot cooling down — wait 1 second and retry."
+                    } else {
+                        "takeScreenshot failed ($errorCode)."
+                    }
+                    callback(false, null, reason, false)
+                }
+            }
+        )
+    }
+
+    private fun captureAndSendScreenshot(ws: WebSocket, requestId: String) {
+        captureScreenshotBase64 { ok, dataUrl, error, privacyPaused ->
+            val payload = JSONObject()
+                .put("type", "screen:screenshot")
+                .put("requestId", requestId)
+                .put("ok", ok)
+            if (ok && dataUrl != null) {
+                payload.put("jpegBase64", dataUrl)
+            } else {
+                if (privacyPaused) payload.put("privacyPaused", true)
+                payload.put("error", error ?: "Screenshot unavailable.")
+            }
+            ws.send(payload.toString())
+        }
+    }
+
+    fun dumpScreenAsJson(): JSONObject {
+        currentNodes.clear()
+        val list = JSONArray()
+        val root = rootInActiveWindow ?: return JSONObject()
+            .put("packageName", "unknown")
+            .put("privacyPaused", false)
+            .put("elements", list)
+
+        val pkg = root.packageName?.toString() ?: "unknown"
+        if (blockedPackages.contains(pkg)) {
+            return JSONObject()
+                .put("packageName", pkg)
+                .put("privacyPaused", true)
+                .put("elements", list)
+        }
+
+        val metrics = resources.displayMetrics
+        val sw = metrics.widthPixels.coerceAtLeast(1).toFloat()
+        val sh = metrics.heightPixels.coerceAtLeast(1).toFloat()
+        val maxNodes = 100
+        var nextId = 1
+        fun traverse(node: AccessibilityNodeInfo?) {
+            if (node == null || node.isPassword || nextId > maxNodes) return
+            val hasText = !node.text.isNullOrBlank() || !node.contentDescription.isNullOrBlank()
+            if (node.isVisibleToUser && (node.isClickable || node.isEditable || node.isScrollable || hasText)) {
+                val rect = Rect()
+                node.getBoundsInScreen(rect)
+                if (rect.width() > 0 && rect.height() > 0) {
+                    list.put(
+                        JSONObject()
+                            .put("id", nextId)
+                            .put("className", node.className?.toString() ?: "")
+                            .put("text", node.text?.toString() ?: "")
+                            .put("contentDescription", node.contentDescription?.toString() ?: "")
+                            .put("clickable", node.isClickable)
+                            .put("editable", node.isEditable)
+                            .put("checked", if (node.isCheckable) node.isChecked else JSONObject.NULL)
+                            .put("bounds", JSONObject()
+                                .put("x", ((rect.left / sw) * 360f).toInt())
+                                .put("y", ((rect.top / sh) * 740f).toInt())
+                                .put("w", ((rect.width() / sw) * 360f).toInt())
+                                .put("h", ((rect.height() / sh) * 740f).toInt()))
+                    )
+                    currentNodes.add(IndexedNode(nextId, node))
+                    nextId++
+                }
+            }
+            for (i in 0 until node.childCount) {
+                traverse(node.getChild(i))
+            }
+        }
+
+        traverse(root)
+        return JSONObject()
+            .put("packageName", pkg)
+            .put("privacyPaused", false)
+            .put("elements", list)
+    }
+
+    private fun tapNodeWithFallback(node: AccessibilityNodeInfo): Boolean {
+        if (node.isClickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+        var parent = node.parent
+        var depth = 0
+        while (parent != null && depth < 4) {
+            if (parent.isClickable && parent.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+            parent = parent.parent
+            depth++
+        }
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        if (rect.width() <= 0 || rect.height() <= 0) return false
+        val path = Path().apply { moveTo(rect.exactCenterX(), rect.exactCenterY()) }
+        val stroke = GestureDescription.StrokeDescription(path, 0, 60)
+        return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+    }
+
+    fun getElementBoundsPct(elementId: Int): JSONObject? {
+        val target = currentNodes.find { it.id == elementId }?.info ?: return null
+        return try {
+            val rect = Rect()
+            target.getBoundsInScreen(rect)
+            if (rect.width() <= 0 || rect.height() <= 0) return null
+            val metrics = resources.displayMetrics
+            val sw = metrics.widthPixels.coerceAtLeast(1).toDouble()
+            val sh = metrics.heightPixels.coerceAtLeast(1).toDouble()
+            JSONObject()
+                .put("xPct", (rect.exactCenterX() / sw).coerceIn(0.0, 1.0))
+                .put("yPct", (rect.exactCenterY() / sh).coerceIn(0.0, 1.0))
+                .put("widthPct", (rect.width() / sw).coerceIn(0.04, 0.95))
+                .put("heightPct", (rect.height() / sh).coerceIn(0.03, 0.6))
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun executeAction(decision: JSONObject): Boolean {
+        return try {
+            when (decision.optString("action")) {
+                "tap" -> {
+                    val id = decision.optInt("elementId", -1)
+                    val target = currentNodes.find { it.id == id }?.info ?: return false
+                    tapNodeWithFallback(target)
+                }
+            "type" -> {
+                val id = decision.optInt("elementId", -1)
+                val text = decision.optString("text", "")
+                val target = currentNodes.find { it.id == id }?.info ?: return false
+                target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                val args = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                }
+                target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            }
+            "tap_point" -> {
+                val xPct = decision.optDouble("xPct", -1.0)
+                val yPct = decision.optDouble("yPct", -1.0)
+                if (xPct in 0.0..1.0 && yPct in 0.0..1.0) {
+                    val metrics = resources.displayMetrics
+                    val tx = (xPct * metrics.widthPixels).toFloat()
+                    val ty = (yPct * metrics.heightPixels).toFloat()
+                    val path = Path().apply { moveTo(tx, ty) }
+                    val stroke = GestureDescription.StrokeDescription(path, 0, 60)
+                    dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+                } else false
+            }
+            "swipe" -> performSwipe(decision.optString("direction", "down"))
+            "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
+            "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
+            else -> false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun performSwipe(direction: String): Boolean {
+        val metrics = resources.displayMetrics
+        val cx = metrics.widthPixels / 2f
+        val cy = metrics.heightPixels / 2f
+        val path = Path().apply {
+            when (direction) {
+                "down" -> {
+                    moveTo(cx, metrics.heightPixels * 0.75f)
+                    lineTo(cx, metrics.heightPixels * 0.25f)
+                }
+                "up" -> {
+                    moveTo(cx, metrics.heightPixels * 0.25f)
+                    lineTo(cx, metrics.heightPixels * 0.75f)
+                }
+                "left" -> {
+                    moveTo(metrics.widthPixels * 0.82f, cy)
+                    lineTo(metrics.widthPixels * 0.18f, cy)
+                }
+                "right" -> {
+                    moveTo(metrics.widthPixels * 0.18f, cy)
+                    lineTo(metrics.widthPixels * 0.82f, cy)
+                }
+                else -> {
+                    moveTo(cx, metrics.heightPixels * 0.75f)
+                    lineTo(cx, metrics.heightPixels * 0.25f)
+                }
+            }
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0, 280)
+        return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+    }
+
+    private var overlayView: SkydiveOverlayView? = null
+
+    /**
+     * Skydive Overlay Hook (requires SYSTEM_ALERT_WINDOW "Display over other apps" permission).
+     * Draws a non-touchable floating cursor, ripple, circle, box, arrow, underline, tick, cross, step badge, or sketch.
+     */
+    fun handleSkydiveOverlay(overlay: JSONObject) {
+        if (overlayView == null && android.provider.Settings.canDrawOverlays(this)) {
+            overlayView = SkydiveOverlayView.attach(this)
+        }
+        val view = overlayView ?: return
+        val kind = overlay.optString("kind", "clear")
+        val metrics = resources.displayMetrics
+        if (kind == "clear") {
+            view.clearAll()
+            return
+        }
+        if (kind == "sketch") {
+            val rawPts = overlay.optJSONArray("points")
+            val pts = mutableListOf<Pair<Float, Float>>()
+            if (rawPts != null) {
+                for (i in 0 until rawPts.length()) {
+                    val p = rawPts.optJSONObject(i) ?: continue
+                    pts.add(
+                        Pair(
+                            (p.optDouble("xPct", 0.5) * metrics.widthPixels).toFloat(),
+                            (p.optDouble("yPct", 0.5) * metrics.heightPixels).toFloat()
+                        )
+                    )
+                }
+            }
+            val keep = overlay.optBoolean("keepExisting", false)
+            view.showSketch(pts, overlay.optString("label", ""), keep)
+            return
+        }
+        val px = (overlay.optDouble("xPct", 0.5) * metrics.widthPixels).toFloat()
+        val py = (overlay.optDouble("yPct", 0.5) * metrics.heightPixels).toFloat()
+        val w = (overlay.optDouble("widthPct", 0.22) * metrics.widthPixels).toFloat()
+        val h = (overlay.optDouble("heightPct", 0.08) * metrics.heightPixels).toFloat()
+        val label = overlay.optString("label", "")
+        val step = if (overlay.has("step") && !overlay.isNull("step")) overlay.optInt("step", 0) else 0
+        val keep = overlay.optBoolean("keepExisting", false)
+        view.showMarker(kind, px, py, w, h, label, step, overlay.optBoolean("clicking", false), keep)
+    }
+}

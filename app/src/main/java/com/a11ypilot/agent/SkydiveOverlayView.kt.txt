@@ -1,0 +1,259 @@
+package com.a11ypilot.agent
+
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.RectF
+import android.os.Handler
+import android.os.Looper
+import android.view.View
+import android.view.WindowManager
+
+class SkydiveOverlayView(context: Context) : View(context) {
+
+    private data class OverlayItem(
+        val kind: String,
+        val cx: Float,
+        val cy: Float,
+        val boxW: Float,
+        val boxH: Float,
+        val label: String,
+        val step: Int,
+        val clicking: Boolean,
+        val sketchPoints: List<Pair<Float, Float>> = emptyList()
+    )
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val items = mutableListOf<OverlayItem>()
+
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 6f
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        color = Color.parseColor("#10B981")
+    }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#3310B981")
+    }
+    private val cursorFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#0A0E17")
+    }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#6EE7B7")
+        textSize = 32f
+        isFakeBoldText = true
+    }
+    private val pillBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#E60A0E17")
+    }
+
+    private val clearRunnable = Runnable { clearAll() }
+
+    private fun applyPalette(hexStroke: String, hexFill: String, hexText: String) {
+        strokePaint.color = Color.parseColor(hexStroke)
+        fillPaint.color = Color.parseColor(hexFill)
+        textPaint.color = Color.parseColor(hexText)
+    }
+
+    private fun pushItem(item: OverlayItem, keepExisting: Boolean, ttlMs: Long) {
+        if (!keepExisting) items.clear()
+        if (items.size >= 5) items.removeAt(0)
+        items.add(item)
+        invalidate()
+        mainHandler.removeCallbacks(clearRunnable)
+        mainHandler.postDelayed(clearRunnable, ttlMs)
+    }
+
+    fun showMarker(
+        kind: String,
+        x: Float,
+        y: Float,
+        w: Float,
+        h: Float,
+        label: String,
+        step: Int,
+        clicking: Boolean,
+        keepExisting: Boolean = false
+    ) {
+        val isPoint = kind != "pointer"
+        pushItem(
+            OverlayItem(kind, x, y, w, h, label, step, clicking),
+            keepExisting = keepExisting && isPoint,
+            ttlMs = if (isPoint) 9500L else 2400L
+        )
+    }
+
+    fun showSketch(
+        points: List<Pair<Float, Float>>,
+        label: String,
+        keepExisting: Boolean = false
+    ) {
+        if (points.size < 2) return
+        val last = points.last()
+        pushItem(
+            OverlayItem("sketch", last.first, last.second, 0f, 0f, label, 0, false, points),
+            keepExisting = keepExisting,
+            ttlMs = 11000L
+        )
+    }
+
+    fun clearAll() {
+        items.clear()
+        invalidate()
+    }
+
+    fun detach() {
+        mainHandler.removeCallbacks(clearRunnable)
+        clearAll()
+        try {
+            val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            wm.removeViewImmediate(this)
+        } catch (_: Exception) {}
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (items.isEmpty()) return
+
+        for (item in items) {
+            when (item.kind) {
+                "tick" -> applyPalette("#10B981", "#3310B981", "#6EE7B7")
+                "cross" -> applyPalette("#F59E0B", "#33F59E0B", "#FDE68A")
+                "circle", "box", "arrow", "underline", "sketch" ->
+                    applyPalette("#818CF8", "#336366F1", "#C7D2FE")
+                else -> applyPalette("#10B981", "#3310B981", "#6EE7B7")
+            }
+
+            when (item.kind) {
+                "circle" -> {
+                    val oval = RectF(
+                        item.cx - item.boxW / 2f,
+                        item.cy - item.boxH / 2f,
+                        item.cx + item.boxW / 2f,
+                        item.cy + item.boxH / 2f
+                    )
+                    canvas.drawOval(oval, fillPaint)
+                    canvas.drawOval(oval, strokePaint)
+                }
+                "box" -> {
+                    val rect = RectF(
+                        item.cx - item.boxW / 2f,
+                        item.cy - item.boxH / 2f,
+                        item.cx + item.boxW / 2f,
+                        item.cy + item.boxH / 2f
+                    )
+                    canvas.drawRoundRect(rect, 22f, 22f, fillPaint)
+                    canvas.drawRoundRect(rect, 22f, 22f, strokePaint)
+                }
+                "underline" -> {
+                    val line = Path().apply {
+                        moveTo(item.cx - item.boxW / 2f, item.cy + item.boxH / 2f)
+                        quadTo(item.cx, item.cy + item.boxH / 2f - 10f, item.cx + item.boxW / 2f, item.cy + item.boxH / 2f)
+                    }
+                    canvas.drawPath(line, strokePaint)
+                }
+                "arrow" -> {
+                    val startX = (item.cx - 140f).coerceAtLeast(32f)
+                    val startY = (item.cy - 110f).coerceAtLeast(32f)
+                    val arrow = Path().apply {
+                        moveTo(startX, startY)
+                        quadTo(item.cx - 20f, startY - 24f, item.cx, item.cy)
+                    }
+                    canvas.drawPath(arrow, strokePaint)
+                    canvas.drawCircle(item.cx, item.cy, 10f, strokePaint)
+                }
+                "tick" -> {
+                    canvas.drawCircle(item.cx, item.cy, 38f, cursorFillPaint)
+                    canvas.drawCircle(item.cx, item.cy, 38f, strokePaint)
+                    val tick = Path().apply {
+                        moveTo(item.cx - 16f, item.cy + 2f)
+                        lineTo(item.cx - 4f, item.cy + 16f)
+                        lineTo(item.cx + 18f, item.cy - 12f)
+                    }
+                    canvas.drawPath(tick, strokePaint)
+                }
+                "cross" -> {
+                    canvas.drawCircle(item.cx, item.cy, 38f, cursorFillPaint)
+                    canvas.drawCircle(item.cx, item.cy, 38f, strokePaint)
+                    canvas.drawLine(item.cx - 14f, item.cy - 14f, item.cx + 14f, item.cy + 14f, strokePaint)
+                    canvas.drawLine(item.cx + 14f, item.cy - 14f, item.cx - 14f, item.cy + 14f, strokePaint)
+                }
+                "sketch" -> {
+                    if (item.sketchPoints.size >= 2) {
+                        val freePath = Path().apply {
+                            moveTo(item.sketchPoints[0].first, item.sketchPoints[0].second)
+                            for (i in 1 until item.sketchPoints.size - 1) {
+                                val midX = (item.sketchPoints[i].first + item.sketchPoints[i + 1].first) / 2f
+                                val midY = (item.sketchPoints[i].second + item.sketchPoints[i + 1].second) / 2f
+                                quadTo(item.sketchPoints[i].first, item.sketchPoints[i].second, midX, midY)
+                            }
+                            val last = item.sketchPoints.last()
+                            lineTo(last.first, last.second)
+                        }
+                        canvas.drawPath(freePath, strokePaint)
+                    }
+                }
+            }
+
+            if (item.step > 0) {
+                val bx = item.cx - item.boxW / 2f
+                val by = item.cy - item.boxH / 2f
+                canvas.drawCircle(bx, by, 24f, cursorFillPaint)
+                canvas.drawCircle(bx, by, 24f, strokePaint)
+                canvas.drawText(item.step.toString(), bx - 9f, by + 11f, textPaint)
+            }
+
+            if (item.clicking) {
+                canvas.drawCircle(item.cx, item.cy, 44f, fillPaint)
+                canvas.drawCircle(item.cx, item.cy, 44f, strokePaint)
+            }
+
+            if (item.label.isNotBlank()) {
+                val tx = (item.cx + 36f).coerceAtMost(width - 280f).coerceAtLeast(24f)
+                val ty = (item.cy + 46f).coerceIn(56f, height - 32f)
+                val tw = textPaint.measureText(item.label)
+                val pillRect = RectF(tx - 16f, ty - 34f, tx + tw + 16f, ty + 14f)
+                canvas.drawRoundRect(pillRect, 14f, 14f, pillBgPaint)
+                canvas.drawRoundRect(pillRect, 14f, 14f, strokePaint)
+                canvas.drawText(item.label, tx, ty, textPaint)
+            }
+        }
+
+        // Draw single living vector pointer at latest target
+        val latest = items.last()
+        val path = Path().apply {
+            moveTo(latest.cx, latest.cy)
+            lineTo(latest.cx + 36f, latest.cy + 24f)
+            lineTo(latest.cx + 18f, latest.cy + 28f)
+            lineTo(latest.cx + 10f, latest.cy + 48f)
+            close()
+        }
+        canvas.drawPath(path, cursorFillPaint)
+        canvas.drawPath(path, strokePaint)
+    }
+
+    companion object {
+        fun attach(context: Context): SkydiveOverlayView {
+            val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            val view = SkydiveOverlayView(context)
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            )
+            wm.addView(view, params)
+            return view
+        }
+    }
+}

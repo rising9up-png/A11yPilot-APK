@@ -1,0 +1,556 @@
+package com.a11ypilot.agent
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import androidx.core.content.ContextCompat
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.Base64
+import androidx.core.app.NotificationCompat
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+class LiveVoiceService : Service() {
+
+    companion object {
+        const val ACTION_START = "com.a11ypilot.agent.ACTION_START_LIVE"
+        const val ACTION_STOP = "com.a11ypilot.agent.ACTION_STOP_LIVE"
+        const val EXTRA_SERVER_URL = "server_url"
+        const val EXTRA_VOICE = "voice"
+        const val EXTRA_LANG = "lang"
+        const val EXTRA_SPEED = "speed"
+        private const val CHANNEL_ID = "a11ypilot_live_voice"
+        private const val NOTIF_ID = 1001
+        var isRunning = false
+            private set
+    }
+
+    private val client = OkHttpClient.Builder()
+        .pingInterval(20, TimeUnit.SECONDS)
+        .build()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val capturing = AtomicBoolean(false)
+
+    private var ws: WebSocket? = null
+    private var audioRecord: AudioRecord? = null
+    private var echoCanceler: AcousticEchoCanceler? = null
+    private var audioTrack: AudioTrack? = null
+    private var micThread: Thread? = null
+    private var lastScreenSentMs = 0L
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        ensureChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopSelfClean()
+            return START_NOT_STICKY
+        }
+
+        val rawBase = (intent?.getStringExtra(EXTRA_SERVER_URL) ?: "").trim()
+        if (rawBase.isBlank()) {
+            stopSelfClean()
+            return START_NOT_STICKY
+        }
+        val withScheme = if (
+            rawBase.startsWith("https://", ignoreCase = true) ||
+            rawBase.startsWith("http://", ignoreCase = true) ||
+            rawBase.startsWith("wss://", ignoreCase = true) ||
+            rawBase.startsWith("ws://", ignoreCase = true)
+        ) rawBase else "https://$rawBase"
+        val serverBase = withScheme.trimEnd('/').removeSuffix("/api/live").trimEnd('/')
+
+        val micGranted = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!micGranted) {
+            stopSelfClean()
+            return START_NOT_STICKY
+        }
+
+        val voice = intent?.getStringExtra(EXTRA_VOICE) ?: "Aoede"
+        val lang = intent?.getStringExtra(EXTRA_LANG) ?: "hinglish"
+        val speed = intent?.getStringExtra(EXTRA_SPEED) ?: "1"
+
+        val notif = buildNotification("Connecting live voice ($voice)...")
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+        } catch (_: SecurityException) {
+            stopSelfClean()
+            return START_NOT_STICKY
+        }
+
+        releaseAudioResources()
+        isRunning = true
+        startLiveSession(serverBase, voice, lang, speed)
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        stopSelfClean()
+        super.onDestroy()
+    }
+
+    private fun buildNotification(statusText: String): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, LiveVoiceService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("A11yPilot Live")
+            .setContentText(statusText)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setOngoing(true)
+            .setContentIntent(openIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent)
+            .build()
+    }
+
+    private fun updateNotification(text: String) {
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIF_ID, buildNotification(text))
+    }
+
+    private fun ensureChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(
+                CHANNEL_ID,
+                "A11yPilot Live Voice",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            nm.createNotificationChannel(ch)
+        }
+    }
+
+    private fun startLiveSession(serverBase: String, voice: String, lang: String, speed: String) {
+        val wsBase = serverBase
+            .replaceFirst("https://", "wss://")
+            .replaceFirst("http://", "ws://")
+        val url = Uri.parse("$wsBase/api/live")
+            .buildUpon()
+            .appendQueryParameter("voice", voice)
+            .appendQueryParameter("lang", lang)
+            .appendQueryParameter("style", "concise")
+            .appendQueryParameter("speed", speed)
+            .build()
+            .toString()
+
+        initSpeakerTrack()
+        ws?.close(1000, "Restarting")
+        ws = client.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                updateNotification("Live · Listening ($voice)")
+                PhoneAgentService.instance?.onLocalSnapshotHook = { snapshot ->
+                    val now = System.currentTimeMillis()
+                    if (now - lastScreenSentMs > 700L) {
+                        lastScreenSentMs = now
+                        sendScreenEvent(webSocket, snapshot)
+                    }
+                }
+                startMicCapture(webSocket)
+                mainHandler.post {
+                    PhoneAgentService.instance?.let { svc ->
+                        sendScreenEvent(webSocket, svc.dumpScreenAsJson())
+                    }
+                }
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                try {
+                    val msg = JSONObject(text)
+                    when (msg.optString("type")) {
+                        "audio" -> {
+                            val b64 = msg.optString("data", "")
+                            if (b64.isNotEmpty()) {
+                                val pcm = Base64.decode(b64, Base64.DEFAULT)
+                                audioTrack?.write(pcm, 0, pcm.size)
+                            }
+                        }
+                        "interrupted" -> {
+                            try {
+                                audioTrack?.pause()
+                                audioTrack?.flush()
+                                audioTrack?.play()
+                            } catch (_: Exception) {}
+                        }
+                        "tool_call" -> {
+                            mainHandler.post { handleToolCall(webSocket, msg) }
+                        }
+                        "error" -> {
+                            updateNotification(msg.optString("message", "Live error"))
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                updateNotification("Disconnected — reopen app to retry")
+                stopSelfClean()
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                stopSelfClean()
+            }
+        })
+    }
+
+    private fun sendScreenEvent(webSocket: WebSocket, snapshot: JSONObject) {
+        val pkg = snapshot.optString("packageName", "android")
+        val privacyPaused = snapshot.optBoolean("privacyPaused", false)
+        val svc = PhoneAgentService.instance
+        val elements = svc?.formatSnapshotAsTextList(snapshot) ?: "Accessibility service not enabled."
+        val summary = if (privacyPaused) {
+            "Privacy Guard paused on UPI/banking screen ($pkg)"
+        } else {
+            "Active app: $pkg"
+        }
+        val payload = JSONObject()
+            .put("type", "screen_event")
+            .put("screen", pkg)
+            .put("summary", summary)
+            .put("privacyPaused", privacyPaused)
+            .put("elementsListText", elements)
+        webSocket.send(payload.toString())
+    }
+
+    private fun handleToolCall(webSocket: WebSocket, msg: JSONObject) {
+        val id = msg.optString("id", "")
+        val name = msg.optString("name", "")
+        val args = msg.optJSONObject("args") ?: JSONObject()
+        val svc = PhoneAgentService.instance
+
+        if (svc == null) {
+            sendToolResponse(
+                webSocket,
+                id,
+                name,
+                JSONObject().put("ok", false).put("error", "Accessibility Service is OFF.")
+            )
+            return
+        }
+
+        if (name == "capture_screenshot" || name == "request_screenshot") {
+            svc.captureScreenshotBase64 { ok, dataUrl, error, privacyPaused ->
+                if (ok && dataUrl != null) {
+                    val b64 = dataUrl.substringAfter("base64,", "")
+                    if (b64.isNotEmpty()) {
+                        webSocket.send(
+                            JSONObject()
+                                .put("type", "video_frame")
+                                .put("data", b64)
+                                .toString()
+                        )
+                    }
+                    sendToolResponse(
+                        webSocket,
+                        id,
+                        name,
+                        JSONObject().put("ok", true).put("message", "Live screenshot sent.")
+                    )
+                } else {
+                    sendToolResponse(
+                        webSocket,
+                        id,
+                        name,
+                        JSONObject()
+                            .put("ok", false)
+                            .put("privacyPaused", privacyPaused)
+                            .put("error", error ?: "Screenshot unavailable.")
+                    )
+                }
+            }
+            return
+        }
+
+        if (name == "undo_last_action") {
+            sendToolResponse(
+                webSocket,
+                id,
+                name,
+                JSONObject()
+                    .put("ok", false)
+                    .put("message", "Automatic undo is not supported on external Android apps; use go_back if appropriate.")
+            )
+            return
+        }
+
+        if (name == "clear_pointers") {
+            svc.handleSkydiveOverlay(JSONObject().put("kind", "clear"))
+            sendToolResponse(webSocket, id, name, JSONObject().put("ok", true).put("message", "Pointers cleared."))
+            return
+        }
+
+        if (name == "point_at") {
+            val overlay = JSONObject()
+                .put("kind", args.optString("style", "circle"))
+                .put("label", args.optString("label", ""))
+                .put("keepExisting", args.optBoolean("keepExisting", false))
+            if (args.has("step") && !args.isNull("step")) {
+                overlay.put("step", args.optInt("step", 0))
+            }
+            val bounds = if (args.has("elementId") && !args.isNull("elementId")) {
+                svc.getElementBoundsPct(args.optInt("elementId", -1))
+            } else null
+            val cellCoords = parseGridCell(args.optString("cell", ""))
+            when {
+                bounds != null -> {
+                    overlay.put("xPct", bounds.optDouble("xPct", 0.5))
+                    overlay.put("yPct", bounds.optDouble("yPct", 0.5))
+                    overlay.put("widthPct", bounds.optDouble("widthPct", 0.22))
+                    overlay.put("heightPct", bounds.optDouble("heightPct", 0.08))
+                }
+                cellCoords != null -> {
+                    overlay.put("xPct", cellCoords.first)
+                    overlay.put("yPct", cellCoords.second)
+                    overlay.put("widthPct", 0.14)
+                    overlay.put("heightPct", 0.08)
+                }
+                else -> {
+                    sendToolResponse(webSocket, id, name, JSONObject().put("ok", false).put("error", "Target element or cell not found."))
+                    return
+                }
+            }
+            svc.handleSkydiveOverlay(overlay)
+            sendToolResponse(webSocket, id, name, JSONObject().put("ok", true).put("message", "Visual marker shown on phone."))
+            return
+        }
+
+        if (name == "draw_sketch") {
+            val rawPts = args.optJSONArray("points")
+            val normPts = org.json.JSONArray()
+            if (rawPts != null) {
+                for (i in 0 until rawPts.length()) {
+                    val p = rawPts.optJSONObject(i) ?: continue
+                    normPts.put(
+                        JSONObject()
+                            .put("xPct", (p.optDouble("x", 500.0) / 1000.0).coerceIn(0.0, 1.0))
+                            .put("yPct", (p.optDouble("y", 500.0) / 1000.0).coerceIn(0.0, 1.0))
+                    )
+                }
+            }
+            val overlay = JSONObject()
+                .put("kind", "sketch")
+                .put("points", normPts)
+                .put("label", args.optString("label", ""))
+                .put("keepExisting", args.optBoolean("keepExisting", false))
+            svc.handleSkydiveOverlay(overlay)
+            sendToolResponse(webSocket, id, name, JSONObject().put("ok", true).put("message", "Sketch drawn on overlay."))
+            return
+        }
+
+        val ok = when (name) {
+            "read_screen" -> true
+            "tap_element" -> svc.executeAction(
+                JSONObject().put("action", "tap").put("elementId", args.optInt("elementId", -1))
+            )
+            "tap_grid" -> {
+                val cellCoords = parseGridCell(args.optString("cell", ""))
+                if (cellCoords != null) {
+                    svc.executeAction(
+                        JSONObject()
+                            .put("action", "tap_point")
+                            .put("xPct", cellCoords.first)
+                            .put("yPct", cellCoords.second)
+                    )
+                } else false
+            }
+            "type_text" -> svc.executeAction(
+                JSONObject()
+                    .put("action", "type")
+                    .put("elementId", args.optInt("elementId", -1))
+                    .put("text", args.optString("text", ""))
+            )
+            "swipe_screen" -> svc.executeAction(
+                JSONObject().put("action", "swipe").put("direction", args.optString("direction", "down"))
+            )
+            "go_back" -> svc.executeAction(JSONObject().put("action", "back"))
+            "go_home" -> svc.executeAction(JSONObject().put("action", "home"))
+            else -> false
+        }
+
+        mainHandler.postDelayed({
+            val fresh = svc.dumpScreenAsJson()
+            val pkg = fresh.optString("packageName", "android")
+            val privacyPaused = fresh.optBoolean("privacyPaused", false)
+            val stateSummary = if (privacyPaused) {
+                "Privacy Guard paused on UPI/banking screen ($pkg)"
+            } else {
+                "Active app: $pkg"
+            }
+            val response = JSONObject()
+                .put("ok", ok)
+                .put("screen", pkg)
+                .put("privacyPaused", privacyPaused)
+                .put("stateSummary", stateSummary)
+                .put("elements", svc.formatSnapshotAsTextList(fresh))
+            sendToolResponse(webSocket, id, name, response)
+        }, if (name == "read_screen") 50L else 280L)
+    }
+
+    private fun parseGridCell(rawCell: String): Pair<Double, Double>? {
+        val cleaned = rawCell.trim().uppercase()
+        if (cleaned.length < 2) return null
+        val colChar = cleaned[0]
+        if (colChar !in 'A'..'H') return null
+        val rowNum = cleaned.substring(1).toIntOrNull() ?: return null
+        if (rowNum !in 1..12) return null
+        val colIdx = colChar - 'A'
+        return Pair((colIdx + 0.5) / 8.0, (rowNum - 0.5) / 12.0)
+    }
+
+    private fun sendToolResponse(webSocket: WebSocket, id: String, name: String, response: JSONObject) {
+        webSocket.send(
+            JSONObject()
+                .put("type", "tool_response")
+                .put("id", id)
+                .put("name", name)
+                .put("response", response)
+                .toString()
+        )
+    }
+
+    private fun initSpeakerTrack() {
+        val sampleRate = 24000
+        val minBuf = AudioTrack.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(4800)
+        audioTrack = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+            )
+            .setBufferSizeInBytes(minBuf * 2)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+        if (audioTrack?.state == AudioTrack.STATE_INITIALIZED) {
+            audioTrack?.play()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startMicCapture(webSocket: WebSocket) {
+        val sampleRate = 16000
+        val minBuf = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(3200)
+        val rec = AudioRecord(
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            minBuf * 2
+        )
+        if (rec.state != AudioRecord.STATE_INITIALIZED) {
+            try { rec.release() } catch (_: Exception) {}
+            updateNotification("Mic unavailable — close other audio apps")
+            return
+        }
+        audioRecord = rec
+        if (AcousticEchoCanceler.isAvailable()) {
+            try {
+                echoCanceler = AcousticEchoCanceler.create(rec.audioSessionId)?.apply {
+                    enabled = true
+                }
+            } catch (_: Exception) {}
+        }
+        capturing.set(true)
+        rec.startRecording()
+        micThread = Thread {
+            val buf = ByteArray(1024)
+            while (capturing.get()) {
+                val read = try { rec.read(buf, 0, buf.size) } catch (_: Exception) { -1 }
+                if (read > 0) {
+                    val b64 = Base64.encodeToString(buf, 0, read, Base64.NO_WRAP)
+                    val sent = webSocket.send(
+                        JSONObject()
+                            .put("type", "audio")
+                            .put("data", b64)
+                            .toString()
+                    )
+                    if (!sent) break
+                }
+            }
+        }.apply { start() }
+    }
+
+    private fun releaseAudioResources() {
+        capturing.set(false)
+        try { micThread?.interrupt() } catch (_: Exception) {}
+        micThread = null
+        try { echoCanceler?.release() } catch (_: Exception) {}
+        echoCanceler = null
+        try {
+            audioRecord?.stop()
+            audioRecord?.release()
+        } catch (_: Exception) {}
+        audioRecord = null
+        try {
+            audioTrack?.stop()
+            audioTrack?.release()
+        } catch (_: Exception) {}
+        audioTrack = null
+    }
+
+    private fun stopSelfClean() {
+        isRunning = false
+        PhoneAgentService.instance?.onLocalSnapshotHook = null
+        releaseAudioResources()
+        try { ws?.close(1000, "Stopped") } catch (_: Exception) {}
+        ws = null
+        try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+        stopSelf()
+    }
+}

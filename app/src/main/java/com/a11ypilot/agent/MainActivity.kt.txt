@@ -1,0 +1,385 @@
+package com.a11ypilot.agent
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Spinner
+import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var statusView: TextView
+    private val voiceIds = listOf(
+        "Aoede", "Kore", "Leda", "en-us-cleo", "hi-in-assistant-2", "hi-in-assistant-12",
+        "Charon", "Puck", "Fenrir", "en-us-koda", "hi-in-assistant-1", "hi-in-assistant-11"
+    )
+    private val voiceLabels = listOf(
+        "Aoede (Female)", "Kore (Female)", "Leda (Female)", "Cleo (Female · New)",
+        "Hindi F2 (Female)", "Hindi F12 (Female)",
+        "Charon (Male)", "Puck (Male)", "Fenrir (Male)", "Koda (Male · New)",
+        "Hindi M1 (Male)", "Hindi M11 (Male)"
+    )
+    private val langs = listOf("hinglish", "hindi", "english")
+    private val speeds = listOf("0.75", "0.9", "1", "1.15", "1.35")
+
+    private fun roundedBox(fillHex: String, strokeHex: String, radiusPx: Float = 28f): GradientDrawable {
+        return GradientDrawable().apply {
+            setColor(Color.parseColor(fillHex))
+            setStroke(2, Color.parseColor(strokeHex))
+            cornerRadius = radiusPx
+        }
+    }
+
+    private fun darkButton(label: String, fillHex: String, strokeHex: String, textHex: String = "#F1F5F9"): Button {
+        return Button(this).apply {
+            text = label
+            isAllCaps = false
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor(textHex))
+            background = roundedBox(fillHex, strokeHex, 24f)
+            setPadding(28, 22, 28, 22)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 0, 18) }
+        }
+    }
+
+    private fun darkInput(hintText: String, initialValue: String): EditText {
+        return EditText(this).apply {
+            hint = hintText
+            setText(initialValue)
+            setTextColor(Color.parseColor("#F1F5F9"))
+            setHintTextColor(Color.parseColor("#64748B"))
+            textSize = 13f
+            background = roundedBox("#0A0E17", "#263244", 20f)
+            setPadding(28, 22, 28, 22)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 6, 0, 18) }
+        }
+    }
+
+    private fun sectionCard(title: String, vararg children: View): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBox("#111827", "#1F2937", 30f)
+            setPadding(32, 28, 32, 22)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 0, 24) }
+            addView(TextView(this@MainActivity).apply {
+                text = title
+                setTextColor(Color.parseColor("#E2E8F0"))
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setPadding(0, 0, 0, 18)
+            })
+            children.forEach { addView(it) }
+        }
+    }
+
+    private fun darkSpinnerAdapter(items: List<String>): ArrayAdapter<String> {
+        return object : ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, items) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val tv = (super.getView(position, convertView, parent) as TextView)
+                tv.setTextColor(Color.parseColor("#F1F5F9"))
+                tv.textSize = 13f
+                tv.setPadding(24, 20, 24, 20)
+                return tv
+            }
+
+            override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val tv = (super.getDropDownView(position, convertView, parent) as TextView)
+                tv.setTextColor(Color.parseColor("#F1F5F9"))
+                tv.setBackgroundColor(Color.parseColor("#161F30"))
+                tv.textSize = 13f
+                tv.setPadding(28, 24, 28, 24)
+                return tv
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_YES)
+        super.onCreate(savedInstanceState)
+        window.statusBarColor = Color.parseColor("#0A0E17")
+        window.navigationBarColor = Color.parseColor("#0A0E17")
+
+        val prefs = getSharedPreferences("a11ypilot_prefs", MODE_PRIVATE)
+
+        val headerTitle = TextView(this).apply {
+            text = "A11yPilot"
+            setTextColor(Color.WHITE)
+            textSize = 24f
+            setTypeface(null, Typeface.BOLD)
+        }
+        val headerSub = TextView(this).apply {
+            text = "Background Voice · Accessibility · Vision"
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 12f
+            setPadding(0, 4, 0, 20)
+        }
+
+        statusView = TextView(this).apply {
+            setTextColor(Color.parseColor("#6EE7B7"))
+            textSize = 12f
+            gravity = Gravity.CENTER
+            background = roundedBox("#064E3B", "#10B981", 22f)
+            setPadding(24, 18, 24, 18)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 0, 24) }
+        }
+
+        val serverInput = darkInput("https://YOUR-PUBLISHED-APP-URL", prefs.getString("last_server_url", "") ?: "")
+
+        val voiceSpinner = Spinner(this).apply {
+            adapter = darkSpinnerAdapter(voiceLabels)
+            val saved = prefs.getString("voice", "Aoede")
+            setSelection(voiceIds.indexOf(saved).coerceAtLeast(0))
+            background = roundedBox("#161F30", "#263244", 18f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 4, 0, 14) }
+        }
+
+        val langSpinner = Spinner(this).apply {
+            adapter = darkSpinnerAdapter(langs)
+            val saved = prefs.getString("lang", "hinglish")
+            setSelection(langs.indexOf(saved).coerceAtLeast(0))
+            background = roundedBox("#161F30", "#263244", 18f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 4, 0, 14) }
+        }
+
+        val speedSpinner = Spinner(this).apply {
+            adapter = darkSpinnerAdapter(speeds.map { "$it" + "x" })
+            val saved = prefs.getString("speed", "1")
+            setSelection(speeds.indexOf(saved).coerceAtLeast(2))
+            background = roundedBox("#161F30", "#263244", 18f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 4, 0, 18) }
+        }
+
+        val startStandaloneBtn = darkButton("Start Background Voice Agent", "#6366F1", "#818CF8", "#FFFFFF").apply {
+            setOnClickListener {
+                val micOk = ContextCompat.checkSelfPermission(
+                    this@MainActivity, Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                val rawServer = serverInput.text.toString().trim()
+                val server = if (
+                    rawServer.isNotBlank() &&
+                    !rawServer.startsWith("https://", ignoreCase = true) &&
+                    !rawServer.startsWith("http://", ignoreCase = true) &&
+                    !rawServer.startsWith("wss://", ignoreCase = true) &&
+                    !rawServer.startsWith("ws://", ignoreCase = true)
+                ) "https://$rawServer" else rawServer
+                val cleanServer = server.trimEnd('/').removeSuffix("/api/live").trimEnd('/')
+                if (!micOk) {
+                    statusView.text = "Allow Microphone permission first."
+                } else if (PhoneAgentService.instance == null) {
+                    statusView.text = "Enable Accessibility Service first."
+                } else if (cleanServer.isBlank()) {
+                    statusView.text = "Paste your published app HTTPS URL first."
+                } else {
+                    val voice = voiceIds[voiceSpinner.selectedItemPosition]
+                    val lang = langs[langSpinner.selectedItemPosition]
+                    val speed = speeds[speedSpinner.selectedItemPosition]
+                    prefs.edit()
+                        .putString("last_server_url", cleanServer)
+                        .putString("voice", voice)
+                        .putString("lang", lang)
+                        .putString("speed", speed)
+                        .apply()
+                    val intent = Intent(this@MainActivity, LiveVoiceService::class.java).apply {
+                        action = LiveVoiceService.ACTION_START
+                        putExtra(LiveVoiceService.EXTRA_SERVER_URL, cleanServer)
+                        putExtra(LiveVoiceService.EXTRA_VOICE, voice)
+                        putExtra(LiveVoiceService.EXTRA_LANG, lang)
+                        putExtra(LiveVoiceService.EXTRA_SPEED, speed)
+                    }
+                    ContextCompat.startForegroundService(this@MainActivity, intent)
+                    statusView.text = "Live Voice Active ($voice) · talk from any app"
+                }
+            }
+        }
+
+        val stopStandaloneBtn = darkButton("Stop Voice Agent", "#450A0A", "#DC2626", "#FCA5A5").apply {
+            setOnClickListener {
+                startService(Intent(this@MainActivity, LiveVoiceService::class.java).apply {
+                    action = LiveVoiceService.ACTION_STOP
+                })
+                statusView.text = "Background Voice Agent stopped."
+            }
+        }
+
+        val enableBtn = darkButton("1. Enable Accessibility Service", "#161F30", "#334155").apply {
+            setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        }
+
+        val overlayBtn = darkButton("2. Allow Display Over Other Apps", "#161F30", "#334155").apply {
+            setOnClickListener {
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            }
+        }
+
+        val micBtn = darkButton("3. Allow Mic + Notifications", "#161F30", "#334155").apply {
+            setOnClickListener {
+                val needed = mutableListOf(Manifest.permission.RECORD_AUDIO)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    needed.add(Manifest.permission.POST_NOTIFICATIONS)
+                }
+                ActivityCompat.requestPermissions(this@MainActivity, needed.toTypedArray(), 200)
+            }
+        }
+
+        val batteryBtn = darkButton("4. Set Battery Unrestricted", "#161F30", "#334155").apply {
+            setOnClickListener {
+                try {
+                    startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+                } catch (_: Exception) {
+                    startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                }
+            }
+        }
+
+        val testShotBtn = darkButton("Test Screenshot (Android 11+)", "#1E1B4B", "#6366F1", "#C7D2FE").apply {
+            setOnClickListener {
+                val svc = PhoneAgentService.instance
+                if (svc == null) {
+                    statusView.text = "Enable Accessibility Service first."
+                } else {
+                    statusView.text = "Capturing screenshot..."
+                    svc.captureScreenshotBase64 { ok, dataUrl, error, privacyPaused ->
+                        runOnUiThread {
+                            statusView.text = when {
+                                ok && dataUrl != null -> "Screenshot OK (${dataUrl.length / 1024} KB)"
+                                privacyPaused -> "Privacy Guard blocked sensitive screen."
+                                else -> error ?: "Screenshot failed."
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val relayInput = darkInput("wss://YOUR-APP/api/device?code=XXXXXX&role=android", prefs.getString("last_ws_url", "") ?: "")
+        val connectRelayBtn = darkButton("Connect Web Simulator Relay", "#161F30", "#263244").apply {
+            setOnClickListener {
+                val url = relayInput.text.toString().trim()
+                val svc = PhoneAgentService.instance
+                if (svc == null) {
+                    statusView.text = "Enable A11yPilot Agent in Accessibility first."
+                } else if (url.isNotBlank()) {
+                    prefs.edit().putString("last_ws_url", url).apply()
+                    svc.connectToRelay(url)
+                    statusView.text = "Connecting to Web Simulator relay..."
+                }
+            }
+        }
+
+        val label = { textStr: String ->
+            TextView(this).apply {
+                text = textStr
+                setTextColor(Color.parseColor("#94A3B8"))
+                textSize = 11f
+            }
+        }
+
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0A0E17"))
+            setPadding(40, 64, 40, 64)
+            addView(headerTitle)
+            addView(headerSub)
+            addView(statusView)
+            addView(
+                sectionCard(
+                    "Live Voice Agent",
+                    label("Published App URL"),
+                    serverInput,
+                    label("Gemini Voice"),
+                    voiceSpinner,
+                    label("Language"),
+                    langSpinner,
+                    label("Speaking Speed"),
+                    speedSpinner,
+                    startStandaloneBtn,
+                    stopStandaloneBtn
+                )
+            )
+            addView(
+                sectionCard(
+                    "Permissions & Screenshot Check",
+                    enableBtn,
+                    overlayBtn,
+                    micBtn,
+                    batteryBtn,
+                    testShotBtn
+                )
+            )
+            addView(
+                sectionCard(
+                    "Optional Web Simulator Relay",
+                    relayInput,
+                    connectRelayBtn
+                )
+            )
+            addView(TextView(this@MainActivity).apply {
+                text = "Android 13+ tip: If Accessibility is greyed out, open App Info -> 3 dots -> Allow restricted settings. Keep Battery Unrestricted."
+                setTextColor(Color.parseColor("#64748B"))
+                textSize = 11f
+                setPadding(8, 4, 8, 8)
+            })
+        }
+
+        setContentView(ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#0A0E17"))
+            addView(layout)
+        })
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val a11yReady = if (PhoneAgentService.instance != null) "ON" else "OFF"
+        val overlayReady = if (Settings.canDrawOverlays(this)) "ON" else "OFF"
+        val micReady = if (
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        ) "ON" else "OFF"
+        val pm = getSystemService(POWER_SERVICE) as PowerManager
+        val battReady = if (pm.isIgnoringBatteryOptimizations(packageName)) "OK" else "OPT"
+        val liveReady = if (LiveVoiceService.isRunning) "LIVE" else "IDLE"
+        statusView.text = "A11y: $a11yReady · Overlay: $overlayReady · Mic: $micReady · Batt: $battReady · $liveReady"
+    }
+}
