@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">A11yPilot</string>
+    <string name="agent_service_desc">Reads screen controls and executes voice commands safely.</string>
+</resources>
