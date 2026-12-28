@@ -1,0 +1,51 @@
+name: Build A11yPilot APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Clean Kotlin filenames
+        run: |
+          cd app/src/main/java/com/a11ypilot/agent
+          rm -f temp.txt
+          for f in *.txt; do
+            [ -f "$f" ] || continue
+            clean=$(echo "$f" | sed -E 's/ \([0-9]+\)//g; s/\.txt$//')
+            mv -f "$f" "$clean"
+          done
+          ls -la
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android API 34
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: A11yPilot-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
